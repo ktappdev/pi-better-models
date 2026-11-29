@@ -1,18 +1,14 @@
 /**
  * data.ts — model data layer for the enhanced /models picker.
  *
- * Coding-focused. Sources, in priority order:
- *   1. modelgrep (https://modelgrep.com/api/v1/models?sort=coding) — no key,
- *      CORS-enabled, republishes Artificial Analysis benchmarks + pricing +
- *      context + capabilities. The primary source. Cached at
- *      ~/.cache/pi/modelgrep.json (TTL 24h).
- *   2. Artificial Analysis free API (https://artificialanalysis.ai/api/v2/
- *      data/llms/models) — first-party, requires ARTIFICIAL_ANALYSIS_API_KEY
- *      (or AA_API_KEY) env var. Used as a fallback ONLY for the coding score:
- *      modelgrep is the richer catalog (AA free tier omits context window,
- *      modalities, per-benchmark detail), so we keep modelgrep for everything
- *      except filling a missing `artificial_analysis_coding_index`. Cached at
- *      ~/.cache/pi/aa.json.
+ * Coding-focused. Sole source:
+ *   modelgrep (https://modelgrep.com/api/v1/models?sort=coding) — no key,
+ *   CORS-enabled, republishes Artificial Analysis benchmarks + pricing +
+ *   context + capabilities. Cached at ~/.cache/pi/modelgrep.json (TTL 24h).
+ *
+ * (Artificial Analysis retired its legacy API — 410 Gone — and discontinued
+ * the coding index entirely, so the first-party AA fallback was removed.
+ * modelgrep still republishes the historical AA Coding Index values.)
  *
  * The headline score is the AA Coding Index (0–100) — a real coding score,
  * not the general Intelligence Index rescaled to look like one. Models without
@@ -87,27 +83,6 @@ interface ModelGrepResponse {
 	data: ModelGrepModel[];
 }
 
-/** Artificial Analysis free-tier model record (subset we use). */
-interface AAFreeModel {
-	slug?: string;
-	name?: string;
-	model_creator?: { slug?: string; name?: string };
-	evaluations?: {
-		artificial_analysis_coding_index?: number | null;
-		artificial_analysis_intelligence_index?: number | null;
-	};
-	pricing?: {
-		price_1m_input_tokens?: number;
-		price_1m_output_tokens?: number;
-	};
-}
-
-/** Legacy free endpoint returns `{ status, prompt_options, data }`. */
-interface AAFreeResponse {
-	status?: number;
-	data?: AAFreeModel[];
-}
-
 // ── DataSource ───────────────────────────────────────────────────────────────
 
 interface DataSourceOptions<T> {
@@ -133,9 +108,22 @@ interface DataSourceOptions<T> {
 	) => Promise<unknown>;
 }
 
+/**
+ * User-visible notifier for the stale-cache fallback path. data.ts has no
+ * access to the extension UI context, so models.ts injects a callback that
+ * surfaces the fallback via ctx.ui.notify (once per source per session).
+ */
+export type StaleCacheNotifier = (label: string, message: string) => void;
+let staleCacheNotifier: StaleCacheNotifier | null = null;
+
+export function setStaleCacheNotifier(fn: StaleCacheNotifier | null): void {
+	staleCacheNotifier = fn;
+}
+
 export class DataSource<T> {
 	private _mem: T | null = null;
 	private _inflight: Promise<T> | null = null;
+	private _staleNotified = false;
 	private readonly opts: Required<DataSourceOptions<T>>;
 
 	constructor(opts: DataSourceOptions<T>) {
@@ -194,12 +182,16 @@ export class DataSource<T> {
 		} catch (error) {
 			const msg = error instanceof Error ? error.message : String(error);
 			if (cached !== undefined) {
-				console.warn(`${this.opts.label} fetch failed, using stale cache: ${msg}`);
+				console.warn(`[pdbg] data.ts: ${this.opts.label} fetch failed, using stale cache: ${msg}`);
+				if (!this._staleNotified) {
+					this._staleNotified = true;
+					staleCacheNotifier?.(this.opts.label, msg);
+				}
 				const val = this.opts.parseCache(cached.data);
 				this._mem = val;
 				return val;
 			}
-			console.warn(`${this.opts.label} unavailable: ${msg}`);
+			console.warn(`[pdbg] data.ts: ${this.opts.label} unavailable: ${msg}`);
 			return this.opts.empty;
 		}
 	}
@@ -297,37 +289,9 @@ export const modelgrep = new DataSource<ModelGrepModel[]>({
 	empty: [],
 });
 
-/**
- * Artificial Analysis free API — coding-index fallback. Only fetched when an
- * API key is set; otherwise skipped (empty), so users without a key pay
- * nothing. Reads ARTIFICIAL_ANALYSIS_API_KEY (preferred) or AA_API_KEY.
- *
- * Uses the legacy `/api/v2/data/llms/models` path: it is the documented free
- * endpoint in the API Reference and accepts the key via `x-api-key`, whereas
- * the newer `/api/v2/language/models/free` sub-path 401s the same key. The
- * legacy path returns the full free-tier payload (597 models, 209 with a
- * coding index) in a single unpaginated response.
- * See https://artificialanalysis.ai/api-reference.
- */
-export const artificialAnalysis = new DataSource<AAFreeModel[]>({
-	label: "artificial-analysis",
-	url: "https://artificialanalysis.ai/api/v2/data/llms/models",
-	headers: () => {
-		const key = process.env.ARTIFICIAL_ANALYSIS_API_KEY ?? process.env.AA_API_KEY;
-		return key ? { "x-api-key": key } : undefined;
-	},
-	skip: () => !process.env.ARTIFICIAL_ANALYSIS_API_KEY && !process.env.AA_API_KEY,
-	cachePath: join(CACHE_DIR, "aa.json"),
-	parse: (raw) => (raw as AAFreeResponse).data ?? [],
-	parseCache: (data) => (data as AAFreeResponse)?.data ?? [],
-	empty: [],
-});
-
-/** Prefetch all upstream model data sources in parallel. */
-export function prefetchModelData(): Promise<
-	[PromiseSettledResult<ModelGrepModel[]>, PromiseSettledResult<AAFreeModel[]>]
-> {
-	return Promise.allSettled([modelgrep.get(), artificialAnalysis.get()]);
+/** Prefetch upstream model data. */
+export function prefetchModelData(): Promise<[PromiseSettledResult<ModelGrepModel[]>]> {
+	return Promise.allSettled([modelgrep.get()]) as Promise<[PromiseSettledResult<ModelGrepModel[]>]>;
 }
 
 // ── Lookup helpers ─────────────────────────────────────────────────────────────
@@ -520,45 +484,27 @@ export async function fetchModelsDevIndex(): Promise<Map<string, ModelsDevModel>
 
 /**
  * The headline score: the Artificial Analysis Coding Index (0–100), a real
- * coding score. Primary source is modelgrep's `benchmarks.artificial_analysis.
- * coding`; when that's null AND a user has set AA_API_KEY, we fall back to
- * Artificial Analysis's first-party `artificial_analysis_coding_index`.
+ * coding score, republished by modelgrep as `benchmarks.artificial_analysis.
+ * coding`.
  *
  * We deliberately do NOT substitute the Intelligence Index or a heuristic
  * blend — those are general-intelligence proxies, not coding scores. A model
  * without a measured coding index scores null and sinks to the unscored tier,
  * which is honest: "we have no coding benchmark for this model."
  */
-function codingScore(g: ModelGrepModel, aaByNorm: Map<string, AAFreeModel>): number | null {
+function codingScore(g: ModelGrepModel): number | null {
 	const aa = g.benchmarks?.artificial_analysis;
 	if (aa?.coding != null) return Math.round(aa.coding);
-
-	// AA first-party fallback (only populated when AA_API_KEY is set).
-	const slug = slugOf(g.id);
-	const aaModel = aaByNorm.get(normalize(slug)) ?? findInIndex(slug, aaByNorm as Map<string, AAFreeModel>);
-	const aaCoding = aaModel?.evaluations?.artificial_analysis_coding_index;
-	return aaCoding == null ? null : Math.round(aaCoding);
-}
-
-/** Build the AA fallback index once per buildBenchIndex() call. */
-function buildAAIndex(): Map<string, AAFreeModel> {
-	const index = new Map<string, AAFreeModel>();
-	for (const m of artificialAnalysis.getCached()) {
-		const key = m.slug ? normalize(m.slug) : m.name ? normalize(m.name) : null;
-		if (!key) continue;
-		if (!index.has(key)) index.set(key, m);
-	}
-	return index;
+	return null;
 }
 
 function buildBenchIndex(): Map<string, BenchmarkEntry> {
 	const index = new Map<string, BenchmarkEntry>();
-	const aaByNorm = buildAAIndex();
 
 	// Rank by coding score (desc); unscored sink to the bottom, holding source
 	// order among themselves (modelgrep already returns coding-sorted, so this
 	// is stable).
-	const scored = modelgrep.getCached().map((g) => ({ g, score: codingScore(g, aaByNorm) }));
+	const scored = modelgrep.getCached().map((g) => ({ g, score: codingScore(g) }));
 	scored.sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
 	scored.forEach(({ g, score }, i) => {
 		const slug = slugOf(g.id);
@@ -575,31 +521,6 @@ function buildBenchIndex(): Map<string, BenchmarkEntry> {
 		};
 		for (const k of [slug, normalize(slug)]) if (!index.has(k)) index.set(k, entry);
 	});
-
-	// AA-only models: modelgrep never lists them, so the loop above never
-	// indexed them — but they're real, scorable models (e.g. GPT-5.6 Terra
-	// Medium). Without this, findInIndex would fuzzy-prefix-match them to an
-	// unrelated modelgrep entry and report the wrong coding score. Index each
-	// AA-only model with its own first-party coding score (no fuzzy fallback:
-	// exact slug key only, so we never shadow a modelgrep entry).
-	for (const m of artificialAnalysis.getCached()) {
-		const slug = m.slug;
-		if (!slug) continue;
-		const norm = normalize(slug);
-		if (index.has(norm)) continue; // modelgrep already scores this model
-		const coding = m.evaluations?.artificial_analysis_coding_index;
-		if (coding == null) continue; // no coding score to index
-		const entry: BenchmarkEntry = {
-			rank: index.size + 1, // provisional — recomputed below
-			model: m.name ?? slug,
-			creator: m.model_creator?.slug ?? "",
-			overallScore: Math.round(coding),
-			categoryScores: { coding: Math.round(coding) },
-			inputPrice: m.pricing?.price_1m_input_tokens ?? null,
-			outputPrice: m.pricing?.price_1m_output_tokens ?? null,
-		};
-		for (const k of [slug, norm]) if (!index.has(k)) index.set(k, entry);
-	}
 	return index;
 }
 
@@ -624,17 +545,14 @@ export function benchScoreColor(
 
 let cachedBenchIndex: Map<string, BenchmarkEntry> | null = null;
 let lastBenchModelGrepRef: ModelGrepModel[] | null = null;
-let lastBenchAARef: AAFreeModel[] | null = null;
 
 export function getBenchIndex(): Map<string, BenchmarkEntry> {
 	const mg = modelgrep.getCached();
-	const aa = artificialAnalysis.getCached();
-	if (cachedBenchIndex && lastBenchModelGrepRef === mg && lastBenchAARef === aa) {
+	if (cachedBenchIndex && lastBenchModelGrepRef === mg) {
 		return cachedBenchIndex;
 	}
 	cachedBenchIndex = buildBenchIndex();
 	lastBenchModelGrepRef = mg;
-	lastBenchAARef = aa;
 	return cachedBenchIndex;
 }
 

@@ -6,8 +6,8 @@
  *   <name>  <provider> · <ctx> · <cost> · 🏅 #rank score
  *
  * Sorted by Artificial Analysis Coding Index when available (best first),
- * then alphabetical. Coding data via ./data.ts (modelgrep primary, AA
- * first-party fallback when AA_API_KEY is set).
+ * then alphabetical. Coding data via ./data.ts (modelgrep sole source — AA
+ * retired its API and coding index).
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -28,6 +28,7 @@ import {
 	modelgrep,
 	prefetchModelData,
 	resolveModelsDev,
+	setStaleCacheNotifier,
 } from "./data.ts";
 import { patchOutBuiltinModelCommand } from "./patch-builtin";
 import { frameLines, icon, modalOverlayWidth, modalWidth } from "./pretty.ts";
@@ -295,6 +296,12 @@ async function showEnhancedPicker(pi: ExtensionAPI, ctx: ExtensionContext): Prom
 	// getAvailable() only; at runtime ctx.modelRegistry is the full
 	// ModelRegistry instance (verified in runner.js) with refresh() and an
 	// async-capable getAvailable(). Reach through the narrowed type.
+	// Surface the stale-cache fallback once per session instead of only in the
+	// console — data.ts has no UI access, so the notifier is injected from here.
+	setStaleCacheNotifier((label) => {
+		ctx.ui.notify(`${label} fetch failed — showing stale cached data`, "warning");
+	});
+
 	type AvailableModels = ReturnType<typeof ctx.modelRegistry.getAvailable>;
 	const registry = ctx.modelRegistry as unknown as {
 		refresh?: () => void;
@@ -605,7 +612,7 @@ async function showEnhancedPicker(pi: ExtensionAPI, ctx: ExtensionContext): Prom
 						.join(" · ");
 					const lines: string[] = [
 						theme.fg(accent, theme.bold(`${icon("picker.model")}  Select model`)),
-						theme.fg("dim", `${detailHeader} · modelgrep + Artificial Analysis`),
+						theme.fg("dim", `${detailHeader} · modelgrep`),
 						thinkLine(),
 						theme.fg("muted", "Search:"),
 						...search.render(inner),

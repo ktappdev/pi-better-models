@@ -494,7 +494,7 @@ describe("memoized data indexes", () => {
 		const { prefetchModelData } = await import("./data.ts");
 		const results = await prefetchModelData();
 		expect(Array.isArray(results)).toBe(true);
-		expect(results.length).toBe(2);
+		expect(results.length).toBe(1);
 	});
 });
 

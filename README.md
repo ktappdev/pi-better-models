@@ -35,13 +35,14 @@ pi install git:github.com/ktappdev/pi-better-models
 
 ## How the score works
 
-The picker uses the **Artificial Analysis Coding Index**, a 0–100 coding-focused score:
+The picker uses the **Artificial Analysis Coding Index**, a 0–100 coding-focused score, republished by [modelgrep](https://modelgrep.com):
 
-1. It first reads `benchmarks.artificial_analysis.coding` from [modelgrep](https://modelgrep.com).
-2. If modelgrep has no coding score, it uses the first-party Artificial Analysis API when an API key is configured.
-3. If neither source has a coding score, the model is shown as unscored.
+1. It reads `benchmarks.artificial_analysis.coding` from modelgrep.
+2. If modelgrep has no coding score for a model, the model is shown as unscored.
 
 There is no intelligence-score rescaling or custom heuristic. The displayed rank is calculated locally across your available, scored models.
+
+> Note: Artificial Analysis retired its legacy public API (410 Gone) and discontinued the Coding Index. The former first-party AA fallback was removed — modelgrep still republishes the historical AA coding values and is now the sole data source.
 
 Grades are calibrated to the current Coding Index range:
 
@@ -50,16 +51,6 @@ Grades are calibrated to the current Coding Index range:
 67–69 B  64–66 B−   61–63 C+   58–60 C
 55–57 C− 50–54 D    <50 F
 ```
-
-## Optional first-party AA fallback
-
-Modelgrep works without a key. To fill coding-score gaps with Artificial Analysis’s first-party data, set a free API key:
-
-```bash
-export ARTIFICIAL_ANALYSIS_API_KEY=aa_xxx
-```
-
-`AA_API_KEY` is also accepted as an alias. Restart Pi after changing the environment.
 
 ## Choose the row details
 
